@@ -1,0 +1,7 @@
+/rust/target/
+/bin/
+*.swp
+*.swo
+.DS_Store
+.idea/
+.vscode/

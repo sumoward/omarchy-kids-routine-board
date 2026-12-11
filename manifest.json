@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.sumoward.kids-routine-board",
+  "name": "Kids Routine Board",
+  "version": "0.1.0",
+  "author": "sumoward",
+  "license": "MIT",
+  "description": "Kid-friendly visual routine and chore board with countdown rings, streaks, and a parent-PIN-protected star reward ledger.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Kids Routine Board",
+    "description": "Visual daily routines, countdown timers, streaks, and star rewards for kids.",
+    "category": "Kids",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showNextStep": true,
+      "autoReminderHighlight": true
+    },
+    "schema": [
+      {
+        "key": "showNextStep",
+        "type": "boolean",
+        "label": "Show next step in bar",
+        "defaultValue": true,
+        "description": "Display the icon and short label of the next unfinished routine step beside the star progress counter."
+      },
+      {
+        "key": "autoReminderHighlight",
+        "type": "boolean",
+        "label": "Highlight scheduled routine reminders",
+        "defaultValue": true,
+        "description": "Accent the bar widget when the active scheduled routine still has unfinished steps."
+      }
+    ]
+  }
+}

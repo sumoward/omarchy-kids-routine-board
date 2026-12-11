@@ -1,0 +1,33 @@
+[package]
+name = "omarchy-kids-routines"
+version = "0.1.0"
+edition = "2024"
+description = "Rust backend and JSON-lines daemon for the Omarchy Quattro Kids Visual Routine & Chore Board plugin"
+license = "MIT"
+
+[lib]
+name = "omarchy_kids_routines"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omarchy-kids-routines"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = { version = "0.5", features = ["std"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+dirs = "6"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
