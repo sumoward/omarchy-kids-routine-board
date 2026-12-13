@@ -493,23 +493,26 @@ impl Session {
         provided_pin: Option<&str>,
         now_utc: DateTime<Utc>,
     ) -> Result<(), (String, String)> {
-        let _lock = acquire_state_lock(&self.state_path).ok();
-        let baseline = match load_existing(&self.state_path) {
-            Ok(Some(latest)) => {
-                self.state = latest.clone();
-                latest
-            }
-            _ => self.state.clone(),
-        };
-
-        if baseline.parent_pin.is_none() {
-            return Err((
-                "pin_not_configured".to_string(),
-                "Set a parent PIN before modifying routines or rewards".to_string(),
-            ));
-        }
-
         if let Some(pin) = provided_pin {
+            let _lock = acquire_state_lock(&self.state_path)
+                .map_err(|e| ("storage_error".to_string(), e.to_string()))?;
+            let baseline = match load_existing(&self.state_path)
+                .map_err(|e| ("storage_error".to_string(), e.to_string()))?
+            {
+                Some(latest) => {
+                    self.state = latest.clone();
+                    latest
+                }
+                None => self.state.clone(),
+            };
+
+            if baseline.parent_pin.is_none() {
+                return Err((
+                    "pin_not_configured".to_string(),
+                    "Set a parent PIN before modifying routines or rewards".to_string(),
+                ));
+            }
+
             let mut staged = baseline.clone();
             if let (Some(rec), Some((failed_attempts, lockout_until))) =
                 (staged.parent_pin.as_mut(), self.volatile_pin_state)
@@ -518,7 +521,7 @@ impl Session {
                 rec.lockout_until = lockout_until;
             }
             let res = verify_pin(&mut staged.parent_pin, pin, now_utc);
-            // Persist lockout / attempt counter updates even on failure,
+            // Persist lockout / attempt counter updates under lock on freshly reloaded state,
             // publishing to live state only when persistence succeeds.
             if staged != baseline {
                 if self.persist_state(&staged).is_ok() {
@@ -533,6 +536,19 @@ impl Session {
             res.map_err(map_pin_err)?;
             self.parent_unlocked_until = Some(now_utc + Duration::seconds(PARENT_UNLOCK_TTL_SECONDS));
             return Ok(());
+        }
+
+        if let Ok(_lock) = acquire_state_lock(&self.state_path)
+            && let Ok(Some(latest)) = load_existing(&self.state_path)
+        {
+            self.state = latest;
+        }
+
+        if self.state.parent_pin.is_none() {
+            return Err((
+                "pin_not_configured".to_string(),
+                "Set a parent PIN before modifying routines or rewards".to_string(),
+            ));
         }
 
         if self.is_parent_unlocked(now_utc) {
@@ -1240,9 +1256,12 @@ mod tests {
         let resp = session.handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc);
         assert!(resp.ok);
 
-        // Break persistence so failed attempt updates cannot be saved to disk.
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        // Break atomic temp-file writes (read-only dir) while keeping lock + read working.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
 
         for _ in 0..crate::pin::MAX_FAILED_ATTEMPTS {
             let resp = session.handle_line_at(
@@ -1282,6 +1301,69 @@ mod tests {
         );
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, "pin_locked_out");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn pin_auth_returns_storage_error_when_lock_or_reload_fails_and_never_overwrites_state() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut session = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"set_pin","pin":"4321"}"#, now_local, now_utc)
+                .ok
+        );
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc)
+                .ok
+        );
+
+        // Reload failure (corrupt JSON on disk) must return storage_error and leave disk untouched.
+        std::fs::write(&path, "{not valid json").unwrap();
+        let resp = session.handle_line_at(
+            r#"{"action":"unlock_parent","pin":"0000"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "storage_error");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+
+        // Lock failure (symlink at lock path) must return storage_error and not overwrite newer state.
+        let mut fresh = crate::models::AppState::default_starter();
+        fresh.parent_pin = session.state.parent_pin.clone();
+        fresh.children[0].name = "Updated Elsewhere".to_string();
+        crate::storage::save_atomic(&path, &fresh).unwrap();
+
+        #[cfg(unix)]
+        {
+            let lock_path = tmp.path().join(format!(".{STATE_FILE_NAME}.lock"));
+            let _ = std::fs::remove_file(&lock_path);
+            let dummy = tmp.path().join("dummy");
+            std::fs::write(&dummy, "x").unwrap();
+            std::os::unix::fs::symlink(&dummy, &lock_path).unwrap();
+
+            let resp = session.handle_line_at(
+                r#"{"action":"unlock_parent","pin":"0000"}"#,
+                now_local,
+                now_utc,
+            );
+            assert!(!resp.ok);
+            assert_eq!(resp.error.unwrap().code, "storage_error");
+
+            let on_disk = crate::storage::load_existing(&path).unwrap().unwrap();
+            assert_eq!(on_disk.children[0].name, "Updated Elsewhere");
+        }
     }
 
     #[test]
@@ -1313,9 +1395,13 @@ mod tests {
             assert_eq!(resp.error.unwrap().code, "pin_incorrect");
         }
 
-        // Break storage, unlock with the valid PIN, then lock again.
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        // Break atomic writes (read-only dir) while lock + reload still work,
+        // unlock with the valid PIN, then lock again.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
         assert!(
             session
                 .handle_line_at(
@@ -1332,7 +1418,11 @@ mod tests {
         );
 
         // Restore storage: one typo must count as attempt 1, not trigger lockout.
-        std::fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let resp = session.handle_line_at(
             r#"{"action":"unlock_parent","pin":"0000"}"#,
             now_local,
