@@ -1,5 +1,6 @@
 use crate::ledger::{
-    LedgerError, StepToggleOutcome, parent_adjust_stars, redeem_reward, star_balance, toggle_step,
+    LedgerError, StepToggleOutcome, parent_adjust_stars, redeem_reward, set_step_completed,
+    star_balance, toggle_step,
 };
 use crate::models::{
     AppState, ChildProfile, LedgerEntry, MAX_ICON_LEN, MAX_LABEL_LEN, RewardItem, Routine,
@@ -48,6 +49,8 @@ pub enum Command {
         step_id: String,
         #[serde(default)]
         date: Option<String>,
+        #[serde(default)]
+        completed: Option<bool>,
     },
     SetPin {
         pin: String,
@@ -571,6 +574,7 @@ impl Session {
                 routine_id,
                 step_id,
                 date,
+                completed,
             } => {
                 let target_date: NaiveDate = match date {
                     Some(ref d) => parse_date_key(d).ok_or_else(|| {
@@ -580,8 +584,18 @@ impl Session {
                 };
                 let outcome = self.mutate_and_persist(|state| {
                     let child = target_child_mut(state, child_id.as_deref())?;
-                    toggle_step(child, &routine_id, &step_id, target_date, now_utc)
-                        .map_err(map_ledger_err)
+                    match completed {
+                        Some(desired) => set_step_completed(
+                            child,
+                            &routine_id,
+                            &step_id,
+                            target_date,
+                            desired,
+                            now_utc,
+                        ),
+                        None => toggle_step(child, &routine_id, &step_id, target_date, now_utc),
+                    }
+                    .map_err(map_ledger_err)
                 })?;
                 let snapshot = self.build_snapshot(now_local, now_utc);
                 to_json(ToggleStepResponse { outcome, snapshot })
@@ -1358,5 +1372,95 @@ mod tests {
         );
         assert!(r_snap.ok);
         assert_eq!(r_snap.data.unwrap()["activeChild"]["starBalance"], 2);
+    }
+
+    #[test]
+    fn explicit_child_id_targets_displayed_child_after_other_panel_switches() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut panel_a = Session::open(path.clone()).unwrap();
+        let mut panel_b = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        let snap_a = panel_a
+            .handle_line_at(r#"{"action":"get_snapshot"}"#, now_local, now_utc)
+            .data
+            .unwrap();
+        let first_child_id = snap_a["activeChildId"].as_str().unwrap().to_string();
+
+        // Panel B configures PIN and adds a second child (making child 2 active on disk).
+        assert!(
+            panel_b
+                .handle_line_at(r#"{"action":"set_pin","pin":"1234"}"#, now_local, now_utc)
+                .ok
+        );
+        let added = panel_b.handle_line_at(
+            r#"{"action":"add_child","name":"Sam","pin":"1234"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(added.ok);
+        let second_child_id = added.data.unwrap()["activeChildId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(first_child_id, second_child_id);
+
+        // Panel A submits a step completion with its displayed child's ID.
+        let req = format!(
+            r#"{{"action":"toggle_step","childId":"{first_child_id}","routineId":"morning","stepId":"brush-teeth-am","completed":true}}"#
+        );
+        let r_a = panel_a.handle_line_at(&req, now_local, now_utc);
+        assert!(r_a.ok);
+
+        let snap = r_a.data.unwrap()["snapshot"].clone();
+        let children = snap["children"].as_array().unwrap();
+        let first = children.iter().find(|c| c["id"] == first_child_id).unwrap();
+        let second = children.iter().find(|c| c["id"] == second_child_id).unwrap();
+        assert_eq!(first["starBalance"], 1);
+        assert_eq!(second["starBalance"], 0);
+    }
+
+    #[test]
+    fn countdown_completion_does_not_undo_step_completed_by_another_panel() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut panel_a = Session::open(path.clone()).unwrap();
+        let mut panel_b = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        let snap_a = panel_a
+            .handle_line_at(r#"{"action":"get_snapshot"}"#, now_local, now_utc)
+            .data
+            .unwrap();
+        let child_id = snap_a["activeChildId"].as_str().unwrap().to_string();
+
+        // Panel B completes the timed step first.
+        let r_b = panel_b.handle_line_at(
+            &format!(
+                r#"{{"action":"toggle_step","childId":"{child_id}","routineId":"morning","stepId":"brush-teeth-am","completed":true}}"#
+            ),
+            now_local,
+            now_utc,
+        );
+        assert!(r_b.ok);
+        assert_eq!(r_b.data.unwrap()["outcome"]["balanceAfter"], 1);
+
+        // Panel A's countdown finishes and requests completed=true: must be a no-op, not undo.
+        let r_a = panel_a.handle_line_at(
+            &format!(
+                r#"{{"action":"toggle_step","childId":"{child_id}","routineId":"morning","stepId":"brush-teeth-am","completed":true}}"#
+            ),
+            now_local,
+            now_utc,
+        );
+        assert!(r_a.ok);
+        let data = r_a.data.unwrap();
+        assert_eq!(data["outcome"]["completed"], true);
+        assert_eq!(data["outcome"]["starsDelta"], 0);
+        assert_eq!(data["outcome"]["balanceAfter"], 1);
+        assert_eq!(data["snapshot"]["activeChild"]["starBalance"], 1);
     }
 }

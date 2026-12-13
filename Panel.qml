@@ -24,6 +24,7 @@ Panel {
     property string errorBanner: ""
 
     // Active countdown timer state (only runs Timer while timerRunning is true)
+    property string timerChildId: ""
     property string timerStepId: ""
     property string timerRoutineId: ""
     property int timerTotalSecs: 0
@@ -124,10 +125,12 @@ Panel {
 
     function startOrToggleTimer(routineId, step) {
         if (!step || !step.durationSecs || step.durationSecs <= 0) return
-        if (root.timerStepId === step.id && root.timerRoutineId === routineId) {
+        var childId = root.activeChild ? root.activeChild.id : ""
+        if (root.timerChildId === childId && root.timerStepId === step.id && root.timerRoutineId === routineId) {
             root.timerRunning = !root.timerRunning
             return
         }
+        root.timerChildId = childId
         root.timerRoutineId = routineId
         root.timerStepId = step.id
         root.timerTotalSecs = step.durationSecs
@@ -156,13 +159,15 @@ Panel {
             } else {
                 root.timerRemainingSecs = 0
                 root.timerRunning = false
-                var r = root.findRoutine(root.timerRoutineId)
-                if (r && !root.isStepDone(r, root.timerStepId)) {
-                    root.sendRequest({
+                if (root.timerRoutineId && root.timerStepId) {
+                    var req = {
                         action: "toggle_step",
                         routineId: root.timerRoutineId,
-                        stepId: root.timerStepId
-                    })
+                        stepId: root.timerStepId,
+                        completed: true
+                    }
+                    if (root.timerChildId) req.childId = root.timerChildId
+                    root.sendRequest(req)
                 }
             }
         }
@@ -489,6 +494,8 @@ Panel {
                                 readonly property bool isTimerTarget: root.timerStepId === modelData.id
                                     && root.currentRoutine
                                     && root.timerRoutineId === root.currentRoutine.id
+                                    && root.activeChild
+                                    && root.timerChildId === root.activeChild.id
 
                                 width: parent.width
                                 implicitHeight: Style.space(64)
@@ -525,11 +532,14 @@ Panel {
                                             anchors.fill: parent
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: {
-                                                root.sendRequest({
+                                                var req = {
                                                     action: "toggle_step",
                                                     routineId: root.currentRoutine.id,
-                                                    stepId: modelData.id
-                                                })
+                                                    stepId: modelData.id,
+                                                    completed: !done
+                                                }
+                                                if (root.activeChild && root.activeChild.id) req.childId = root.activeChild.id
+                                                root.sendRequest(req)
                                             }
                                         }
                                     }
@@ -562,11 +572,14 @@ Panel {
                                             anchors.fill: parent
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: {
-                                                root.sendRequest({
+                                                var req = {
                                                     action: "toggle_step",
                                                     routineId: root.currentRoutine.id,
-                                                    stepId: modelData.id
-                                                })
+                                                    stepId: modelData.id,
+                                                    completed: !done
+                                                }
+                                                if (root.activeChild && root.activeChild.id) req.childId = root.activeChild.id
+                                                root.sendRequest(req)
                                             }
                                         }
                                     }
@@ -726,10 +739,12 @@ Panel {
                                                 if (!root.parentUnlocked) {
                                                     root.activeTab = "parent"
                                                 } else {
-                                                    root.sendRequest({
+                                                    var req = {
                                                         action: "redeem_reward",
                                                         rewardId: modelData.id
-                                                    })
+                                                    }
+                                                    if (root.activeChild && root.activeChild.id) req.childId = root.activeChild.id
+                                                    root.sendRequest(req)
                                                 }
                                             }
                                         }
@@ -931,11 +946,15 @@ Panel {
                                     MouseArea {
                                         anchors.fill: parent
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: root.sendRequest({
-                                            action: "adjust_stars",
-                                            delta: modelData.delta,
-                                            note: modelData.note
-                                        })
+                                        onClicked: {
+                                            var req = {
+                                                action: "adjust_stars",
+                                                delta: modelData.delta,
+                                                note: modelData.note
+                                            }
+                                            if (root.activeChild && root.activeChild.id) req.childId = root.activeChild.id
+                                            root.sendRequest(req)
+                                        }
                                     }
                                 }
                             }

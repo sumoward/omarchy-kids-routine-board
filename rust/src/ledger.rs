@@ -35,6 +35,47 @@ pub fn star_balance(child: &ChildProfile) -> i64 {
     child.ledger.iter().map(|e| e.delta).sum::<i64>().max(0)
 }
 
+pub fn set_step_completed(
+    child: &mut ChildProfile,
+    routine_id: &str,
+    step_id: &str,
+    date: NaiveDate,
+    desired_completed: bool,
+    now: DateTime<Utc>,
+) -> Result<StepToggleOutcome, LedgerError> {
+    let routine = child
+        .routines
+        .iter()
+        .find(|r| r.id == routine_id)
+        .ok_or_else(|| LedgerError::RoutineNotFound(routine_id.to_string()))?;
+
+    if !routine.steps.iter().any(|s| s.id == step_id) {
+        return Err(LedgerError::StepNotFound(
+            step_id.to_string(),
+            routine_id.to_string(),
+        ));
+    }
+
+    let key = date_key(date);
+    let already_done = child
+        .day_logs
+        .get(&key)
+        .and_then(|l| l.completed_steps.get(routine_id))
+        .is_some_and(|list| list.iter().any(|id| id == step_id));
+
+    if already_done == desired_completed {
+        return Ok(StepToggleOutcome {
+            completed: already_done,
+            routine_completed_now: false,
+            bonus_awarded_now: false,
+            stars_delta: 0,
+            balance_after: star_balance(child),
+        });
+    }
+
+    toggle_step(child, routine_id, step_id, date, now)
+}
+
 pub fn toggle_step(
     child: &mut ChildProfile,
     routine_id: &str,
