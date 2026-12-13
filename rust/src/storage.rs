@@ -1,5 +1,5 @@
 use crate::models::{AppState, new_id};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -41,6 +41,82 @@ pub fn default_state_path() -> Result<PathBuf, StorageError> {
         .ok_or(StorageError::NoStateDir)?;
 
     Ok(base.join(STATE_DIR_NAME).join(STATE_FILE_NAME))
+}
+
+pub fn lock_path_for(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(STATE_FILE_NAME);
+    parent.join(format!(".{file_name}.lock"))
+}
+
+pub fn acquire_state_lock(path: &Path) -> Result<File, StorageError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    fs::create_dir_all(parent).map_err(|source| StorageError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if parent != std::env::temp_dir() {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let lock_path = lock_path_for(path);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).map_err(|source| StorageError::Io {
+        path: lock_path.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    }
+    file.lock().map_err(|source| StorageError::Io {
+        path: lock_path,
+        source,
+    })?;
+    Ok(file)
+}
+
+pub fn load_existing(path: &Path) -> Result<Option<AppState>, StorageError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path).map_err(|source| StorageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|source| StorageError::CorruptJson {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+pub fn load_or_init_locked(path: &Path) -> Result<AppState, StorageError> {
+    let _lock = acquire_state_lock(path)?;
+    load_or_init(path)
 }
 
 pub fn load_or_init(path: &Path) -> Result<AppState, StorageError> {

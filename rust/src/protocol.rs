@@ -7,7 +7,9 @@ use crate::models::{
 };
 use crate::pin::{PinError, hash_pin, verify_pin};
 use crate::schedule::{ActiveRoutineResolution, resolve_active_routine};
-use crate::storage::{StorageError, load_or_init, save_atomic};
+use crate::storage::{
+    StorageError, acquire_state_lock, load_existing, load_or_init_locked, save_atomic,
+};
 use crate::streaks::{RoutineProgress, StreakSummary, child_streaks, routine_progress};
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -278,7 +280,7 @@ pub struct Session {
 
 impl Session {
     pub fn open(state_path: PathBuf) -> Result<Self, StorageError> {
-        let state = load_or_init(&state_path)?;
+        let state = load_or_init_locked(&state_path)?;
         Ok(Self {
             state_path,
             state,
@@ -444,11 +446,25 @@ impl Session {
             .map_err(|e| ("storage_error".to_string(), e.to_string()))
     }
 
+    fn refresh_state(&mut self) {
+        if let Ok(_lock) = acquire_state_lock(&self.state_path) {
+            if let Ok(Some(latest)) = load_existing(&self.state_path) {
+                self.state = latest;
+            }
+        }
+    }
+
     fn mutate_and_persist<T, F>(&mut self, f: F) -> Result<T, (String, String)>
     where
         F: FnOnce(&mut AppState) -> Result<T, (String, String)>,
     {
-        let mut staged = self.state.clone();
+        let _lock = acquire_state_lock(&self.state_path)
+            .map_err(|e| ("storage_error".to_string(), e.to_string()))?;
+        let mut staged = match load_existing(&self.state_path) {
+            Ok(Some(latest)) => latest,
+            Ok(None) => self.state.clone(),
+            Err(e) => return Err(("storage_error".to_string(), e.to_string())),
+        };
         let output = f(&mut staged)?;
         self.persist_state(&staged)?;
         self.state = staged;
@@ -460,7 +476,16 @@ impl Session {
         provided_pin: Option<&str>,
         now_utc: DateTime<Utc>,
     ) -> Result<(), (String, String)> {
-        if self.state.parent_pin.is_none() {
+        let _lock = acquire_state_lock(&self.state_path).ok();
+        let baseline = match load_existing(&self.state_path) {
+            Ok(Some(latest)) => {
+                self.state = latest.clone();
+                latest
+            }
+            _ => self.state.clone(),
+        };
+
+        if baseline.parent_pin.is_none() {
             return Err((
                 "pin_not_configured".to_string(),
                 "Set a parent PIN before modifying routines or rewards".to_string(),
@@ -468,7 +493,7 @@ impl Session {
         }
 
         if let Some(pin) = provided_pin {
-            let mut staged = self.state.clone();
+            let mut staged = baseline.clone();
             if let (Some(rec), Some((failed_attempts, lockout_until))) =
                 (staged.parent_pin.as_mut(), self.volatile_pin_state)
             {
@@ -478,7 +503,7 @@ impl Session {
             let res = verify_pin(&mut staged.parent_pin, pin, now_utc);
             // Persist lockout / attempt counter updates even on failure,
             // publishing to live state only when persistence succeeds.
-            if staged != self.state {
+            if staged != baseline {
                 if self.persist_state(&staged).is_ok() {
                     self.state = staged;
                     self.volatile_pin_state = None;
@@ -517,11 +542,15 @@ impl Session {
             })),
 
             Command::BarSummary => {
+                self.refresh_state();
                 let summary = self.build_bar_summary(now_local);
                 to_json(summary)
             }
 
-            Command::GetSnapshot => to_json(self.build_snapshot(now_local, now_utc)),
+            Command::GetSnapshot => {
+                self.refresh_state();
+                to_json(self.build_snapshot(now_local, now_utc))
+            }
 
             Command::SelectChild { child_id } => {
                 self.mutate_and_persist(|state| {
@@ -559,11 +588,19 @@ impl Session {
             }
 
             Command::SetPin { pin, current_pin } => {
-                if self.state.parent_pin.is_some() {
+                self.refresh_state();
+                let had_pin = self.state.parent_pin.is_some();
+                if had_pin {
                     self.require_parent_auth(current_pin.as_deref(), now_utc)?;
                 }
                 let record = hash_pin(&pin).map_err(map_pin_err)?;
                 self.mutate_and_persist(|state| {
+                    if !had_pin && state.parent_pin.is_some() {
+                        return Err((
+                            "pin_required".to_string(),
+                            "Parent PIN is already configured".to_string(),
+                        ));
+                    }
                     state.parent_pin = Some(record);
                     Ok(())
                 })?;
@@ -580,6 +617,7 @@ impl Session {
 
             Command::LockParent => {
                 self.parent_unlocked_until = None;
+                self.refresh_state();
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -1282,5 +1320,43 @@ mod tests {
                 )
                 .ok
         );
+    }
+
+    #[test]
+    fn independent_panels_do_not_overwrite_each_others_saved_changes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut panel_a = Session::open(path.clone()).unwrap();
+        let mut panel_b = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        // Panel A completes step 1.
+        let r_a = panel_a.handle_line_at(
+            r#"{"id":"a1","action":"toggle_step","routineId":"morning","stepId":"brush-teeth-am"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(r_a.ok);
+        assert_eq!(r_a.data.unwrap()["snapshot"]["activeChild"]["starBalance"], 1);
+
+        // Panel B (which opened before Panel A's save) completes step 2.
+        let r_b = panel_b.handle_line_at(
+            r#"{"id":"b1","action":"toggle_step","routineId":"morning","stepId":"get-dressed"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(r_b.ok);
+        let b_snap = r_b.data.unwrap()["snapshot"].clone();
+        assert_eq!(b_snap["activeChild"]["starBalance"], 2);
+
+        // Panel A's subsequent snapshot reload sees both completed steps.
+        let r_snap = panel_a.handle_line_at(
+            r#"{"id":"a2","action":"get_snapshot"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(r_snap.ok);
+        assert_eq!(r_snap.data.unwrap()["activeChild"]["starBalance"], 2);
     }
 }
