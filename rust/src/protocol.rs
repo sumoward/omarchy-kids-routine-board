@@ -1,5 +1,6 @@
 use crate::ledger::{
-    LedgerError, StepToggleOutcome, parent_adjust_stars, redeem_reward, star_balance, toggle_step,
+    LedgerError, StepToggleOutcome, parent_adjust_stars, redeem_reward, set_step_completed,
+    star_balance, toggle_step,
 };
 use crate::models::{
     AppState, ChildProfile, LedgerEntry, MAX_ICON_LEN, MAX_LABEL_LEN, RewardItem, Routine,
@@ -7,7 +8,9 @@ use crate::models::{
 };
 use crate::pin::{PinError, hash_pin, verify_pin};
 use crate::schedule::{ActiveRoutineResolution, resolve_active_routine};
-use crate::storage::{StorageError, load_or_init, save_atomic};
+use crate::storage::{
+    StorageError, acquire_state_lock, load_existing, load_or_init_locked, save_atomic,
+};
 use crate::streaks::{RoutineProgress, StreakSummary, child_streaks, routine_progress};
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -46,6 +49,8 @@ pub enum Command {
         step_id: String,
         #[serde(default)]
         date: Option<String>,
+        #[serde(default)]
+        completed: Option<bool>,
     },
     SetPin {
         pin: String,
@@ -273,16 +278,32 @@ pub struct Session {
     state_path: PathBuf,
     state: AppState,
     parent_unlocked_until: Option<DateTime<Utc>>,
+    volatile_pin_state: Option<(u32, Option<DateTime<Utc>>)>,
 }
 
 impl Session {
     pub fn open(state_path: PathBuf) -> Result<Self, StorageError> {
-        let state = load_or_init(&state_path)?;
+        let state = load_or_init_locked(&state_path)?;
         Ok(Self {
             state_path,
             state,
             parent_unlocked_until: None,
+            volatile_pin_state: None,
         })
+    }
+
+    /// Open an existing state snapshot without acquiring a writable lock file,
+    /// falling back to locked initialization only when the state file does not exist.
+    pub fn open_read_only(state_path: PathBuf) -> Result<Self, StorageError> {
+        if let Some(state) = load_existing(&state_path)? {
+            return Ok(Self {
+                state_path,
+                state,
+                parent_unlocked_until: None,
+                volatile_pin_state: None,
+            });
+        }
+        Self::open(state_path)
     }
 
     pub fn is_parent_unlocked(&self, now_utc: DateTime<Utc>) -> bool {
@@ -437,9 +458,34 @@ impl Session {
         }
     }
 
-    fn persist(&self) -> Result<(), (String, String)> {
-        save_atomic(&self.state_path, &self.state)
+    fn persist_state(&self, state: &AppState) -> Result<(), (String, String)> {
+        save_atomic(&self.state_path, state)
             .map_err(|e| ("storage_error".to_string(), e.to_string()))
+    }
+
+    fn refresh_state(&mut self) {
+        if let Ok(_lock) = acquire_state_lock(&self.state_path)
+            && let Ok(Some(latest)) = load_existing(&self.state_path)
+        {
+            self.state = latest;
+        }
+    }
+
+    fn mutate_and_persist<T, F>(&mut self, f: F) -> Result<T, (String, String)>
+    where
+        F: FnOnce(&mut AppState) -> Result<T, (String, String)>,
+    {
+        let _lock = acquire_state_lock(&self.state_path)
+            .map_err(|e| ("storage_error".to_string(), e.to_string()))?;
+        let mut staged = match load_existing(&self.state_path) {
+            Ok(Some(latest)) => latest,
+            Ok(None) => self.state.clone(),
+            Err(e) => return Err(("storage_error".to_string(), e.to_string())),
+        };
+        let output = f(&mut staged)?;
+        self.persist_state(&staged)?;
+        self.state = staged;
+        Ok(output)
     }
 
     fn require_parent_auth(
@@ -447,7 +493,16 @@ impl Session {
         provided_pin: Option<&str>,
         now_utc: DateTime<Utc>,
     ) -> Result<(), (String, String)> {
-        if self.state.parent_pin.is_none() {
+        let _lock = acquire_state_lock(&self.state_path).ok();
+        let baseline = match load_existing(&self.state_path) {
+            Ok(Some(latest)) => {
+                self.state = latest.clone();
+                latest
+            }
+            _ => self.state.clone(),
+        };
+
+        if baseline.parent_pin.is_none() {
             return Err((
                 "pin_not_configured".to_string(),
                 "Set a parent PIN before modifying routines or rewards".to_string(),
@@ -455,9 +510,26 @@ impl Session {
         }
 
         if let Some(pin) = provided_pin {
-            let res = verify_pin(&mut self.state.parent_pin, pin, now_utc);
-            // Persist lockout / attempt counter updates even on failure.
-            let _ = self.persist();
+            let mut staged = baseline.clone();
+            if let (Some(rec), Some((failed_attempts, lockout_until))) =
+                (staged.parent_pin.as_mut(), self.volatile_pin_state)
+            {
+                rec.failed_attempts = failed_attempts;
+                rec.lockout_until = lockout_until;
+            }
+            let res = verify_pin(&mut staged.parent_pin, pin, now_utc);
+            // Persist lockout / attempt counter updates even on failure,
+            // publishing to live state only when persistence succeeds.
+            if staged != baseline {
+                if self.persist_state(&staged).is_ok() {
+                    self.state = staged;
+                    self.volatile_pin_state = None;
+                } else if let Some(rec) = staged.parent_pin.as_ref() {
+                    self.volatile_pin_state = Some((rec.failed_attempts, rec.lockout_until));
+                }
+            } else {
+                self.volatile_pin_state = None;
+            }
             res.map_err(map_pin_err)?;
             self.parent_unlocked_until = Some(now_utc + Duration::seconds(PARENT_UNLOCK_TTL_SECONDS));
             return Ok(());
@@ -474,19 +546,6 @@ impl Session {
         ))
     }
 
-    fn target_child_mut(&mut self, child_id: Option<&str>) -> Result<&mut ChildProfile, (String, String)> {
-        match child_id {
-            Some(id) => self
-                .state
-                .find_child_mut(id)
-                .ok_or_else(|| ("child_not_found".to_string(), format!("Child '{id}' not found"))),
-            None => self
-                .state
-                .active_child_mut()
-                .ok_or_else(|| ("no_children".to_string(), "No child profile configured".to_string())),
-        }
-    }
-
     fn dispatch(
         &mut self,
         command: Command,
@@ -500,21 +559,27 @@ impl Session {
             })),
 
             Command::BarSummary => {
+                self.refresh_state();
                 let summary = self.build_bar_summary(now_local);
                 to_json(summary)
             }
 
-            Command::GetSnapshot => to_json(self.build_snapshot(now_local, now_utc)),
+            Command::GetSnapshot => {
+                self.refresh_state();
+                to_json(self.build_snapshot(now_local, now_utc))
+            }
 
             Command::SelectChild { child_id } => {
-                if self.state.find_child(&child_id).is_none() {
-                    return Err((
-                        "child_not_found".to_string(),
-                        format!("Child '{child_id}' not found"),
-                    ));
-                }
-                self.state.active_child_id = Some(child_id);
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    if state.find_child(&child_id).is_none() {
+                        return Err((
+                            "child_not_found".to_string(),
+                            format!("Child '{child_id}' not found"),
+                        ));
+                    }
+                    state.active_child_id = Some(child_id);
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -523,6 +588,7 @@ impl Session {
                 routine_id,
                 step_id,
                 date,
+                completed,
             } => {
                 let target_date: NaiveDate = match date {
                     Some(ref d) => parse_date_key(d).ok_or_else(|| {
@@ -530,23 +596,45 @@ impl Session {
                     })?,
                     None => now_local.date(),
                 };
-                let child = self.target_child_mut(child_id.as_deref())?;
-                let outcome = toggle_step(child, &routine_id, &step_id, target_date, now_utc)
-                    .map_err(map_ledger_err)?;
-                self.persist()?;
+                let outcome = self.mutate_and_persist(|state| {
+                    let child = target_child_mut(state, child_id.as_deref())?;
+                    match completed {
+                        Some(desired) => set_step_completed(
+                            child,
+                            &routine_id,
+                            &step_id,
+                            target_date,
+                            desired,
+                            now_utc,
+                        ),
+                        None => toggle_step(child, &routine_id, &step_id, target_date, now_utc),
+                    }
+                    .map_err(map_ledger_err)
+                })?;
                 let snapshot = self.build_snapshot(now_local, now_utc);
                 to_json(ToggleStepResponse { outcome, snapshot })
             }
 
             Command::SetPin { pin, current_pin } => {
-                if self.state.parent_pin.is_some() {
+                self.refresh_state();
+                let had_pin = self.state.parent_pin.is_some();
+                if had_pin {
                     self.require_parent_auth(current_pin.as_deref(), now_utc)?;
                 }
                 let record = hash_pin(&pin).map_err(map_pin_err)?;
-                self.state.parent_pin = Some(record);
+                self.mutate_and_persist(|state| {
+                    if !had_pin && state.parent_pin.is_some() {
+                        return Err((
+                            "pin_required".to_string(),
+                            "Parent PIN is already configured".to_string(),
+                        ));
+                    }
+                    state.parent_pin = Some(record);
+                    Ok(())
+                })?;
+                self.volatile_pin_state = None;
                 self.parent_unlocked_until =
                     Some(now_utc + Duration::seconds(PARENT_UNLOCK_TTL_SECONDS));
-                self.persist()?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -557,6 +645,7 @@ impl Session {
 
             Command::LockParent => {
                 self.parent_unlocked_until = None;
+                self.refresh_state();
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -587,32 +676,36 @@ impl Session {
 
                 let child = ChildProfile::starter(&clean_name, &clean_avatar, &clean_accent);
                 let new_child_id = child.id.clone();
-                self.state.children.push(child);
-                self.state.active_child_id = Some(new_child_id);
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    state.children.push(child);
+                    state.active_child_id = Some(new_child_id);
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
             Command::RemoveChild { child_id, pin } => {
                 self.require_parent_auth(pin.as_deref(), now_utc)?;
-                if self.state.children.len() <= 1 {
-                    return Err((
-                        "cannot_remove_last_child".to_string(),
-                        "At least one child profile must remain".to_string(),
-                    ));
-                }
-                let before = self.state.children.len();
-                self.state.children.retain(|c| c.id != child_id);
-                if self.state.children.len() == before {
-                    return Err((
-                        "child_not_found".to_string(),
-                        format!("Child '{child_id}' not found"),
-                    ));
-                }
-                if self.state.active_child_id.as_deref() == Some(child_id.as_str()) {
-                    self.state.active_child_id = self.state.children.first().map(|c| c.id.clone());
-                }
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    if state.children.len() <= 1 {
+                        return Err((
+                            "cannot_remove_last_child".to_string(),
+                            "At least one child profile must remain".to_string(),
+                        ));
+                    }
+                    let before = state.children.len();
+                    state.children.retain(|c| c.id != child_id);
+                    if state.children.len() == before {
+                        return Err((
+                            "child_not_found".to_string(),
+                            format!("Child '{child_id}' not found"),
+                        ));
+                    }
+                    if state.active_child_id.as_deref() == Some(child_id.as_str()) {
+                        state.active_child_id = state.children.first().map(|c| c.id.clone());
+                    }
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -623,13 +716,16 @@ impl Session {
             } => {
                 self.require_parent_auth(pin.as_deref(), now_utc)?;
                 let validated = validate_routine_input(routine)?;
-                let child = self.target_child_mut(child_id.as_deref())?;
-                if let Some(existing) = child.routines.iter_mut().find(|r| r.id == validated.id) {
-                    *existing = validated;
-                } else {
-                    child.routines.push(validated);
-                }
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    let child = target_child_mut(state, child_id.as_deref())?;
+                    if let Some(existing) = child.routines.iter_mut().find(|r| r.id == validated.id)
+                    {
+                        *existing = validated;
+                    } else {
+                        child.routines.push(validated);
+                    }
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -639,16 +735,18 @@ impl Session {
                 pin,
             } => {
                 self.require_parent_auth(pin.as_deref(), now_utc)?;
-                let child = self.target_child_mut(child_id.as_deref())?;
-                let before = child.routines.len();
-                child.routines.retain(|r| r.id != routine_id);
-                if child.routines.len() == before {
-                    return Err((
-                        "routine_not_found".to_string(),
-                        format!("Routine '{routine_id}' not found"),
-                    ));
-                }
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    let child = target_child_mut(state, child_id.as_deref())?;
+                    let before = child.routines.len();
+                    child.routines.retain(|r| r.id != routine_id);
+                    if child.routines.len() == before {
+                        return Err((
+                            "routine_not_found".to_string(),
+                            format!("Routine '{routine_id}' not found"),
+                        ));
+                    }
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -659,9 +757,11 @@ impl Session {
                 pin,
             } => {
                 self.require_parent_auth(pin.as_deref(), now_utc)?;
-                let child = self.target_child_mut(child_id.as_deref())?;
-                parent_adjust_stars(child, delta, &note, now_utc).map_err(map_ledger_err)?;
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    let child = target_child_mut(state, child_id.as_deref())?;
+                    parent_adjust_stars(child, delta, &note, now_utc).map_err(map_ledger_err)?;
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -696,13 +796,15 @@ impl Session {
                     cost_stars: reward.cost_stars,
                     enabled: reward.enabled,
                 };
-                let child = self.target_child_mut(child_id.as_deref())?;
-                if let Some(existing) = child.rewards.iter_mut().find(|r| r.id == item.id) {
-                    *existing = item;
-                } else {
-                    child.rewards.push(item);
-                }
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    let child = target_child_mut(state, child_id.as_deref())?;
+                    if let Some(existing) = child.rewards.iter_mut().find(|r| r.id == item.id) {
+                        *existing = item;
+                    } else {
+                        child.rewards.push(item);
+                    }
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -712,16 +814,18 @@ impl Session {
                 pin,
             } => {
                 self.require_parent_auth(pin.as_deref(), now_utc)?;
-                let child = self.target_child_mut(child_id.as_deref())?;
-                let before = child.rewards.len();
-                child.rewards.retain(|r| r.id != reward_id);
-                if child.rewards.len() == before {
-                    return Err((
-                        "reward_not_found".to_string(),
-                        format!("Reward '{reward_id}' not found"),
-                    ));
-                }
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    let child = target_child_mut(state, child_id.as_deref())?;
+                    let before = child.rewards.len();
+                    child.rewards.retain(|r| r.id != reward_id);
+                    if child.rewards.len() == before {
+                        return Err((
+                            "reward_not_found".to_string(),
+                            format!("Reward '{reward_id}' not found"),
+                        ));
+                    }
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
 
@@ -731,12 +835,28 @@ impl Session {
                 pin,
             } => {
                 self.require_parent_auth(pin.as_deref(), now_utc)?;
-                let child = self.target_child_mut(child_id.as_deref())?;
-                redeem_reward(child, &reward_id, now_utc).map_err(map_ledger_err)?;
-                self.persist()?;
+                self.mutate_and_persist(|state| {
+                    let child = target_child_mut(state, child_id.as_deref())?;
+                    redeem_reward(child, &reward_id, now_utc).map_err(map_ledger_err)?;
+                    Ok(())
+                })?;
                 to_json(self.build_snapshot(now_local, now_utc))
             }
         }
+    }
+}
+
+fn target_child_mut<'a>(
+    state: &'a mut AppState,
+    child_id: Option<&str>,
+) -> Result<&'a mut ChildProfile, (String, String)> {
+    match child_id {
+        Some(id) => state
+            .find_child_mut(id)
+            .ok_or_else(|| ("child_not_found".to_string(), format!("Child '{id}' not found"))),
+        None => state
+            .active_child_mut()
+            .ok_or_else(|| ("no_children".to_string(), "No child profile configured".to_string())),
     }
 }
 
@@ -1038,5 +1158,323 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(rewards, 4);
+    }
+
+    #[test]
+    fn failed_persist_leaves_live_session_unchanged_and_retry_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut session = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        // Replace state file with a directory so atomic rename fails deterministically.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        // Toggle step fails to persist -> live session must not retain step or star change.
+        let resp = session.handle_line_at(
+            r#"{"id":"1","action":"toggle_step","routineId":"morning","stepId":"brush-teeth-am"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "storage_error");
+
+        let snap_resp =
+            session.handle_line_at(r#"{"id":"2","action":"get_snapshot"}"#, now_local, now_utc);
+        assert!(snap_resp.ok);
+        let snap = snap_resp.data.unwrap();
+        assert_eq!(snap["activeChild"]["starBalance"], 0);
+        let morning = snap["activeChild"]["routines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "morning")
+            .unwrap();
+        assert!(morning["completedStepIds"].as_array().unwrap().is_empty());
+
+        // SetPin failure must also leave PIN unconfigured and session locked.
+        let resp = session.handle_line_at(
+            r#"{"id":"3","action":"set_pin","pin":"4321"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "storage_error");
+
+        let snap_resp =
+            session.handle_line_at(r#"{"id":"4","action":"get_snapshot"}"#, now_local, now_utc);
+        let snap = snap_resp.data.unwrap();
+        assert_eq!(snap["pinConfigured"], false);
+        assert_eq!(snap["parentUnlocked"], false);
+
+        // Restore writable path and retry toggle_step -> applies cleanly (not reversed).
+        std::fs::remove_dir(&path).unwrap();
+        let resp = session.handle_line_at(
+            r#"{"id":"5","action":"toggle_step","routineId":"morning","stepId":"brush-teeth-am"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(resp.ok);
+        let data = resp.data.unwrap();
+        assert_eq!(data["outcome"]["completed"], true);
+        assert_eq!(data["outcome"]["balanceAfter"], 1);
+        assert_eq!(data["snapshot"]["activeChild"]["starBalance"], 1);
+    }
+
+    #[test]
+    fn pin_lockout_still_enforced_when_storage_fails() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut session = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        let resp = session.handle_line_at(
+            r#"{"action":"set_pin","pin":"4321"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(resp.ok);
+        let resp = session.handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc);
+        assert!(resp.ok);
+
+        // Break persistence so failed attempt updates cannot be saved to disk.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        for _ in 0..crate::pin::MAX_FAILED_ATTEMPTS {
+            let resp = session.handle_line_at(
+                r#"{"action":"unlock_parent","pin":"0000"}"#,
+                now_local,
+                now_utc,
+            );
+            assert!(!resp.ok);
+            assert_eq!(resp.error.unwrap().code, "pin_incorrect");
+        }
+
+        // Even with the right PIN, the session must enforce lockout.
+        let resp = session.handle_line_at(
+            r#"{"action":"unlock_parent","pin":"4321"}"#,
+            now_local,
+            now_utc + Duration::seconds(5),
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "pin_locked_out");
+
+        // After cooldown expires, a wrong PIN must clear the expired lockout override
+        // and count fresh failures instead of disabling rate limiting.
+        let after_cooldown = now_utc + Duration::seconds(crate::pin::LOCKOUT_SECONDS + 1);
+        for _ in 0..crate::pin::MAX_FAILED_ATTEMPTS {
+            let resp = session.handle_line_at(
+                r#"{"action":"unlock_parent","pin":"0000"}"#,
+                now_local,
+                after_cooldown,
+            );
+            assert!(!resp.ok);
+            assert_eq!(resp.error.unwrap().code, "pin_incorrect");
+        }
+        let resp = session.handle_line_at(
+            r#"{"action":"unlock_parent","pin":"4321"}"#,
+            now_local,
+            after_cooldown + Duration::seconds(5),
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "pin_locked_out");
+    }
+
+    #[test]
+    fn successful_unlock_during_storage_failure_resets_attempt_counter() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut session = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"set_pin","pin":"4321"}"#, now_local, now_utc)
+                .ok
+        );
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc)
+                .ok
+        );
+
+        // Save 4 failed attempts while storage is writable.
+        for _ in 0..(crate::pin::MAX_FAILED_ATTEMPTS - 1) {
+            let resp = session.handle_line_at(
+                r#"{"action":"unlock_parent","pin":"0000"}"#,
+                now_local,
+                now_utc,
+            );
+            assert_eq!(resp.error.unwrap().code, "pin_incorrect");
+        }
+
+        // Break storage, unlock with the valid PIN, then lock again.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            session
+                .handle_line_at(
+                    r#"{"action":"unlock_parent","pin":"4321"}"#,
+                    now_local,
+                    now_utc,
+                )
+                .ok
+        );
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc)
+                .ok
+        );
+
+        // Restore storage: one typo must count as attempt 1, not trigger lockout.
+        std::fs::remove_dir(&path).unwrap();
+        let resp = session.handle_line_at(
+            r#"{"action":"unlock_parent","pin":"0000"}"#,
+            now_local,
+            now_utc,
+        );
+        assert_eq!(resp.error.unwrap().code, "pin_incorrect");
+        assert!(
+            session
+                .handle_line_at(
+                    r#"{"action":"unlock_parent","pin":"4321"}"#,
+                    now_local,
+                    now_utc,
+                )
+                .ok
+        );
+    }
+
+    #[test]
+    fn independent_panels_do_not_overwrite_each_others_saved_changes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut panel_a = Session::open(path.clone()).unwrap();
+        let mut panel_b = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        // Panel A completes step 1.
+        let r_a = panel_a.handle_line_at(
+            r#"{"id":"a1","action":"toggle_step","routineId":"morning","stepId":"brush-teeth-am"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(r_a.ok);
+        assert_eq!(r_a.data.unwrap()["snapshot"]["activeChild"]["starBalance"], 1);
+
+        // Panel B (which opened before Panel A's save) completes step 2.
+        let r_b = panel_b.handle_line_at(
+            r#"{"id":"b1","action":"toggle_step","routineId":"morning","stepId":"get-dressed"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(r_b.ok);
+        let b_snap = r_b.data.unwrap()["snapshot"].clone();
+        assert_eq!(b_snap["activeChild"]["starBalance"], 2);
+
+        // Panel A's subsequent snapshot reload sees both completed steps.
+        let r_snap = panel_a.handle_line_at(
+            r#"{"id":"a2","action":"get_snapshot"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(r_snap.ok);
+        assert_eq!(r_snap.data.unwrap()["activeChild"]["starBalance"], 2);
+    }
+
+    #[test]
+    fn explicit_child_id_targets_displayed_child_after_other_panel_switches() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut panel_a = Session::open(path.clone()).unwrap();
+        let mut panel_b = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        let snap_a = panel_a
+            .handle_line_at(r#"{"action":"get_snapshot"}"#, now_local, now_utc)
+            .data
+            .unwrap();
+        let first_child_id = snap_a["activeChildId"].as_str().unwrap().to_string();
+
+        // Panel B configures PIN and adds a second child (making child 2 active on disk).
+        assert!(
+            panel_b
+                .handle_line_at(r#"{"action":"set_pin","pin":"1234"}"#, now_local, now_utc)
+                .ok
+        );
+        let added = panel_b.handle_line_at(
+            r#"{"action":"add_child","name":"Sam","pin":"1234"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(added.ok);
+        let second_child_id = added.data.unwrap()["activeChildId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(first_child_id, second_child_id);
+
+        // Panel A submits a step completion with its displayed child's ID.
+        let req = format!(
+            r#"{{"action":"toggle_step","childId":"{first_child_id}","routineId":"morning","stepId":"brush-teeth-am","completed":true}}"#
+        );
+        let r_a = panel_a.handle_line_at(&req, now_local, now_utc);
+        assert!(r_a.ok);
+
+        let snap = r_a.data.unwrap()["snapshot"].clone();
+        let children = snap["children"].as_array().unwrap();
+        let first = children.iter().find(|c| c["id"] == first_child_id).unwrap();
+        let second = children.iter().find(|c| c["id"] == second_child_id).unwrap();
+        assert_eq!(first["starBalance"], 1);
+        assert_eq!(second["starBalance"], 0);
+    }
+
+    #[test]
+    fn countdown_completion_does_not_undo_step_completed_by_another_panel() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut panel_a = Session::open(path.clone()).unwrap();
+        let mut panel_b = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        let snap_a = panel_a
+            .handle_line_at(r#"{"action":"get_snapshot"}"#, now_local, now_utc)
+            .data
+            .unwrap();
+        let child_id = snap_a["activeChildId"].as_str().unwrap().to_string();
+
+        // Panel B completes the timed step first.
+        let r_b = panel_b.handle_line_at(
+            &format!(
+                r#"{{"action":"toggle_step","childId":"{child_id}","routineId":"morning","stepId":"brush-teeth-am","completed":true}}"#
+            ),
+            now_local,
+            now_utc,
+        );
+        assert!(r_b.ok);
+        assert_eq!(r_b.data.unwrap()["outcome"]["balanceAfter"], 1);
+
+        // Panel A's countdown finishes and requests completed=true: must be a no-op, not undo.
+        let r_a = panel_a.handle_line_at(
+            &format!(
+                r#"{{"action":"toggle_step","childId":"{child_id}","routineId":"morning","stepId":"brush-teeth-am","completed":true}}"#
+            ),
+            now_local,
+            now_utc,
+        );
+        assert!(r_a.ok);
+        let data = r_a.data.unwrap();
+        assert_eq!(data["outcome"]["completed"], true);
+        assert_eq!(data["outcome"]["starsDelta"], 0);
+        assert_eq!(data["outcome"]["balanceAfter"], 1);
+        assert_eq!(data["snapshot"]["activeChild"]["starBalance"], 1);
     }
 }

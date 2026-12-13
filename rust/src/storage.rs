@@ -1,5 +1,6 @@
 use crate::models::{AppState, new_id};
-use std::fs::{self, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -43,6 +44,131 @@ pub fn default_state_path() -> Result<PathBuf, StorageError> {
     Ok(base.join(STATE_DIR_NAME).join(STATE_FILE_NAME))
 }
 
+fn is_dedicated_app_dir(dir: &Path) -> bool {
+    dir.file_name() == Some(OsStr::new(STATE_DIR_NAME))
+}
+
+fn create_private_dir_if_missing(dir: &Path) -> Result<(), StorageError> {
+    if dir.as_os_str().is_empty() || dir.exists() {
+        return Ok(());
+    }
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|source| StorageError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(unix)]
+const fn o_nofollow_flag() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+}
+
+pub fn lock_path_for(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(STATE_FILE_NAME);
+    parent.join(format!(".{file_name}.lock"))
+}
+
+pub fn acquire_state_lock(path: &Path) -> Result<File, StorageError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    // Create missing parent with 0700, but never alter permissions on an existing
+    // caller-owned directory during lock acquisition.
+    create_private_dir_if_missing(parent)?;
+
+    let lock_path = lock_path_for(path);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(o_nofollow_flag());
+    }
+    let file = opts.open(&lock_path).map_err(|source| StorageError::Io {
+        path: lock_path.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata().is_ok_and(|meta| meta.is_file()) {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+    }
+    file.lock().map_err(|source| StorageError::Io {
+        path: lock_path,
+        source,
+    })?;
+    Ok(file)
+}
+
+pub fn load_existing(path: &Path) -> Result<Option<AppState>, StorageError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path).map_err(|source| StorageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|source| StorageError::CorruptJson {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+pub fn load_or_init_locked(path: &Path) -> Result<AppState, StorageError> {
+    let _lock = acquire_state_lock(path)?;
+    load_or_init(path)
+}
+
 pub fn load_or_init(path: &Path) -> Result<AppState, StorageError> {
     if !path.exists() {
         let state = AppState::default_starter();
@@ -67,15 +193,14 @@ pub fn save_atomic(path: &Path, state: &AppState) -> Result<(), StorageError> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    fs::create_dir_all(parent).map_err(|source| StorageError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
+    create_private_dir_if_missing(parent)?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if is_dedicated_app_dir(parent) {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let payload = serde_json::to_vec_pretty(state)?;
@@ -166,5 +291,79 @@ mod tests {
         let err = load_or_init(&path).unwrap_err();
         assert!(matches!(err, StorageError::CorruptJson { .. }));
         assert_eq!(fs::read_to_string(&path).unwrap(), "{not-valid-json");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_existing_state_preserves_custom_parent_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let custom_dir = tmp.path().join("shared-dir");
+        fs::create_dir(&custom_dir).unwrap();
+        fs::set_permissions(&custom_dir, fs::Permissions::from_mode(0o750)).unwrap();
+
+        let path = custom_dir.join(STATE_FILE_NAME);
+        let state = AppState::default_starter();
+        let payload = serde_json::to_vec_pretty(&state).unwrap();
+        fs::write(&path, payload).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let loaded = load_or_init_locked(&path).unwrap();
+        assert_eq!(loaded, state);
+        assert_eq!(
+            fs::metadata(&custom_dir).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+
+        let lock_before = lock_path_for(&path);
+        fs::set_permissions(&custom_dir, fs::Permissions::from_mode(0o770)).unwrap();
+        save_atomic(&path, &state).unwrap();
+        let lock_after = lock_path_for(&path);
+        assert_eq!(lock_before, lock_after);
+        assert_eq!(
+            fs::metadata(&custom_dir).unwrap().permissions().mode() & 0o777,
+            0o770
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_lock_path_without_changing_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("unrelated.txt");
+        fs::write(&target, "hello").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let state_path = tmp.path().join(STATE_FILE_NAME);
+        let lock_path = lock_path_for(&state_path);
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+        assert!(acquire_state_lock(&state_path).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_existing_works_in_read_only_directory_without_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("ro-state");
+        fs::create_dir(&dir).unwrap();
+        let state_path = dir.join(STATE_FILE_NAME);
+        let state = AppState::default_starter();
+        save_atomic(&state_path, &state).unwrap();
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let loaded = load_existing(&state_path).unwrap().unwrap();
+        assert_eq!(loaded, state);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
