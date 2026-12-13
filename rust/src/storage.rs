@@ -1,4 +1,5 @@
 use crate::models::{AppState, new_id};
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,16 +53,8 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn is_shared_writable_dir(dir: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(dir) {
-            return (meta.permissions().mode() & 0o022) != 0;
-        }
-    }
-    let _ = dir;
-    false
+fn is_dedicated_app_dir(dir: &Path) -> bool {
+    dir.file_name() == Some(OsStr::new(STATE_DIR_NAME))
 }
 
 fn create_private_dir_if_missing(dir: &Path) -> Result<(), StorageError> {
@@ -82,8 +75,7 @@ fn create_private_dir_if_missing(dir: &Path) -> Result<(), StorageError> {
 }
 
 fn private_lock_dir() -> Result<PathBuf, StorageError> {
-    let base = dirs::runtime_dir()
-        .or_else(dirs::state_dir)
+    let base = dirs::state_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
         .ok_or(StorageError::NoStateDir)?;
     Ok(base.join(STATE_DIR_NAME).join("locks"))
@@ -99,20 +91,16 @@ pub fn lock_path_for(path: &Path) -> Result<PathBuf, StorageError> {
         .and_then(|n| n.to_str())
         .unwrap_or(STATE_FILE_NAME);
 
-    if is_shared_writable_dir(parent) {
-        let lock_dir = private_lock_dir()?;
-        create_private_dir_if_missing(&lock_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700));
-        }
-        let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        let key = format!("{}/{file_name}", canonical_parent.to_string_lossy());
-        return Ok(lock_dir.join(format!("{:016x}.lock", fnv1a64(key.as_bytes()))));
+    let lock_dir = private_lock_dir()?;
+    create_private_dir_if_missing(&lock_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700));
     }
-
-    Ok(parent.join(format!(".{file_name}.lock")))
+    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let key = format!("{}/{file_name}", canonical_parent.to_string_lossy());
+    Ok(lock_dir.join(format!("{:016x}.lock", fnv1a64(key.as_bytes()))))
 }
 
 pub fn acquire_state_lock(path: &Path) -> Result<File, StorageError> {
@@ -206,15 +194,14 @@ pub fn save_atomic(path: &Path, state: &AppState) -> Result<(), StorageError> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    fs::create_dir_all(parent).map_err(|source| StorageError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
+    create_private_dir_if_missing(parent)?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if is_dedicated_app_dir(parent) {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let payload = serde_json::to_vec_pretty(state)?;
@@ -328,6 +315,16 @@ mod tests {
         assert_eq!(
             fs::metadata(&custom_dir).unwrap().permissions().mode() & 0o777,
             0o750
+        );
+
+        let lock_before = lock_path_for(&path).unwrap();
+        fs::set_permissions(&custom_dir, fs::Permissions::from_mode(0o770)).unwrap();
+        save_atomic(&path, &state).unwrap();
+        let lock_after = lock_path_for(&path).unwrap();
+        assert_eq!(lock_before, lock_after);
+        assert_eq!(
+            fs::metadata(&custom_dir).unwrap().permissions().mode() & 0o777,
+            0o770
         );
     }
 }
