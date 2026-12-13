@@ -65,6 +65,40 @@ fn create_private_dir_if_missing(dir: &Path) -> Result<(), StorageError> {
     })
 }
 
+#[cfg(unix)]
+const fn o_nofollow_flag() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+}
+
 pub fn lock_path_for(path: &Path) -> PathBuf {
     let parent = path
         .parent()
@@ -88,24 +122,13 @@ pub fn acquire_state_lock(path: &Path) -> Result<File, StorageError> {
     create_private_dir_if_missing(parent)?;
 
     let lock_path = lock_path_for(path);
-    if let Ok(meta) = fs::symlink_metadata(&lock_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(StorageError::Io {
-            path: lock_path,
-            source: std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Refusing to follow symbolic link at lock path",
-            ),
-        });
-    }
-
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(o_nofollow_flag());
     }
     let file = opts.open(&lock_path).map_err(|source| StorageError::Io {
         path: lock_path.clone(),
@@ -114,7 +137,9 @@ pub fn acquire_state_lock(path: &Path) -> Result<File, StorageError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        if file.metadata().is_ok_and(|meta| meta.is_file()) {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
     }
     file.lock().map_err(|source| StorageError::Io {
         path: lock_path,
@@ -300,5 +325,45 @@ mod tests {
             fs::metadata(&custom_dir).unwrap().permissions().mode() & 0o777,
             0o770
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_lock_path_without_changing_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("unrelated.txt");
+        fs::write(&target, "hello").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let state_path = tmp.path().join(STATE_FILE_NAME);
+        let lock_path = lock_path_for(&state_path);
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+        assert!(acquire_state_lock(&state_path).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_existing_works_in_read_only_directory_without_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("ro-state");
+        fs::create_dir(&dir).unwrap();
+        let state_path = dir.join(STATE_FILE_NAME);
+        let state = AppState::default_starter();
+        save_atomic(&state_path, &state).unwrap();
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let loaded = load_existing(&state_path).unwrap().unwrap();
+        assert_eq!(loaded, state);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

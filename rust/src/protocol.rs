@@ -292,6 +292,20 @@ impl Session {
         })
     }
 
+    /// Open an existing state snapshot without acquiring a writable lock file,
+    /// falling back to locked initialization only when the state file does not exist.
+    pub fn open_read_only(state_path: PathBuf) -> Result<Self, StorageError> {
+        if let Some(state) = load_existing(&state_path)? {
+            return Ok(Self {
+                state_path,
+                state,
+                parent_unlocked_until: None,
+                volatile_pin_state: None,
+            });
+        }
+        Self::open(state_path)
+    }
+
     pub fn is_parent_unlocked(&self, now_utc: DateTime<Utc>) -> bool {
         self.parent_unlocked_until
             .is_some_and(|until| now_utc < until)
@@ -450,10 +464,10 @@ impl Session {
     }
 
     fn refresh_state(&mut self) {
-        if let Ok(_lock) = acquire_state_lock(&self.state_path) {
-            if let Ok(Some(latest)) = load_existing(&self.state_path) {
-                self.state = latest;
-            }
+        if let Ok(_lock) = acquire_state_lock(&self.state_path)
+            && let Ok(Some(latest)) = load_existing(&self.state_path)
+        {
+            self.state = latest;
         }
     }
 

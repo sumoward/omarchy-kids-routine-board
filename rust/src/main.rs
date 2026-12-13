@@ -96,7 +96,12 @@ fn main() -> ExitCode {
         },
     };
 
-    let mut session = match Session::open(path) {
+    let session_res = if mode == "bar-summary" {
+        Session::open_read_only(path)
+    } else {
+        Session::open(path)
+    };
+    let mut session = match session_res {
         Ok(s) => s,
         Err(e) => {
             let err = ResponseEnvelope::err(None, "startup_error", e.to_string());
