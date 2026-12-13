@@ -273,8 +273,7 @@ pub struct Session {
     state_path: PathBuf,
     state: AppState,
     parent_unlocked_until: Option<DateTime<Utc>>,
-    volatile_pin_attempts: u32,
-    volatile_pin_lockout_until: Option<DateTime<Utc>>,
+    volatile_pin_state: Option<(u32, Option<DateTime<Utc>>)>,
 }
 
 impl Session {
@@ -284,8 +283,7 @@ impl Session {
             state_path,
             state,
             parent_unlocked_until: None,
-            volatile_pin_attempts: 0,
-            volatile_pin_lockout_until: None,
+            volatile_pin_state: None,
         })
     }
 
@@ -471,16 +469,11 @@ impl Session {
 
         if let Some(pin) = provided_pin {
             let mut staged = self.state.clone();
-            if let Some(rec) = staged.parent_pin.as_mut() {
-                if self.volatile_pin_attempts > rec.failed_attempts {
-                    rec.failed_attempts = self.volatile_pin_attempts;
-                }
-                if let Some(v_until) = self.volatile_pin_lockout_until {
-                    rec.lockout_until = match rec.lockout_until {
-                        Some(existing) if existing >= v_until => Some(existing),
-                        _ => Some(v_until),
-                    };
-                }
+            if let (Some(rec), Some((failed_attempts, lockout_until))) =
+                (staged.parent_pin.as_mut(), self.volatile_pin_state)
+            {
+                rec.failed_attempts = failed_attempts;
+                rec.lockout_until = lockout_until;
             }
             let res = verify_pin(&mut staged.parent_pin, pin, now_utc);
             // Persist lockout / attempt counter updates even on failure,
@@ -488,15 +481,12 @@ impl Session {
             if staged != self.state {
                 if self.persist_state(&staged).is_ok() {
                     self.state = staged;
-                    self.volatile_pin_attempts = 0;
-                    self.volatile_pin_lockout_until = None;
+                    self.volatile_pin_state = None;
                 } else if let Some(rec) = staged.parent_pin.as_ref() {
-                    self.volatile_pin_attempts = rec.failed_attempts;
-                    self.volatile_pin_lockout_until = rec.lockout_until;
+                    self.volatile_pin_state = Some((rec.failed_attempts, rec.lockout_until));
                 }
-            } else if res.is_ok() {
-                self.volatile_pin_attempts = 0;
-                self.volatile_pin_lockout_until = None;
+            } else {
+                self.volatile_pin_state = None;
             }
             res.map_err(map_pin_err)?;
             self.parent_unlocked_until = Some(now_utc + Duration::seconds(PARENT_UNLOCK_TTL_SECONDS));
@@ -577,8 +567,7 @@ impl Session {
                     state.parent_pin = Some(record);
                     Ok(())
                 })?;
-                self.volatile_pin_attempts = 0;
-                self.volatile_pin_lockout_until = None;
+                self.volatile_pin_state = None;
                 self.parent_unlocked_until =
                     Some(now_utc + Duration::seconds(PARENT_UNLOCK_TTL_SECONDS));
                 to_json(self.build_snapshot(now_local, now_utc))
@@ -1207,5 +1196,91 @@ mod tests {
         );
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, "pin_locked_out");
+
+        // After cooldown expires, a wrong PIN must clear the expired lockout override
+        // and count fresh failures instead of disabling rate limiting.
+        let after_cooldown = now_utc + Duration::seconds(crate::pin::LOCKOUT_SECONDS + 1);
+        for _ in 0..crate::pin::MAX_FAILED_ATTEMPTS {
+            let resp = session.handle_line_at(
+                r#"{"action":"unlock_parent","pin":"0000"}"#,
+                now_local,
+                after_cooldown,
+            );
+            assert!(!resp.ok);
+            assert_eq!(resp.error.unwrap().code, "pin_incorrect");
+        }
+        let resp = session.handle_line_at(
+            r#"{"action":"unlock_parent","pin":"4321"}"#,
+            now_local,
+            after_cooldown + Duration::seconds(5),
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "pin_locked_out");
+    }
+
+    #[test]
+    fn successful_unlock_during_storage_failure_resets_attempt_counter() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut session = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"set_pin","pin":"4321"}"#, now_local, now_utc)
+                .ok
+        );
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc)
+                .ok
+        );
+
+        // Save 4 failed attempts while storage is writable.
+        for _ in 0..(crate::pin::MAX_FAILED_ATTEMPTS - 1) {
+            let resp = session.handle_line_at(
+                r#"{"action":"unlock_parent","pin":"0000"}"#,
+                now_local,
+                now_utc,
+            );
+            assert_eq!(resp.error.unwrap().code, "pin_incorrect");
+        }
+
+        // Break storage, unlock with the valid PIN, then lock again.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            session
+                .handle_line_at(
+                    r#"{"action":"unlock_parent","pin":"4321"}"#,
+                    now_local,
+                    now_utc,
+                )
+                .ok
+        );
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc)
+                .ok
+        );
+
+        // Restore storage: one typo must count as attempt 1, not trigger lockout.
+        std::fs::remove_dir(&path).unwrap();
+        let resp = session.handle_line_at(
+            r#"{"action":"unlock_parent","pin":"0000"}"#,
+            now_local,
+            now_utc,
+        );
+        assert_eq!(resp.error.unwrap().code, "pin_incorrect");
+        assert!(
+            session
+                .handle_line_at(
+                    r#"{"action":"unlock_parent","pin":"4321"}"#,
+                    now_local,
+                    now_utc,
+                )
+                .ok
+        );
     }
 }
