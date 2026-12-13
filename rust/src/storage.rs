@@ -44,15 +44,6 @@ pub fn default_state_path() -> Result<PathBuf, StorageError> {
     Ok(base.join(STATE_DIR_NAME).join(STATE_FILE_NAME))
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
 fn is_dedicated_app_dir(dir: &Path) -> bool {
     dir.file_name() == Some(OsStr::new(STATE_DIR_NAME))
 }
@@ -74,14 +65,7 @@ fn create_private_dir_if_missing(dir: &Path) -> Result<(), StorageError> {
     })
 }
 
-fn private_lock_dir() -> Result<PathBuf, StorageError> {
-    let base = dirs::state_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
-        .ok_or(StorageError::NoStateDir)?;
-    Ok(base.join(STATE_DIR_NAME).join("locks"))
-}
-
-pub fn lock_path_for(path: &Path) -> Result<PathBuf, StorageError> {
+pub fn lock_path_for(path: &Path) -> PathBuf {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -90,17 +74,7 @@ pub fn lock_path_for(path: &Path) -> Result<PathBuf, StorageError> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(STATE_FILE_NAME);
-
-    let lock_dir = private_lock_dir()?;
-    create_private_dir_if_missing(&lock_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700));
-    }
-    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-    let key = format!("{}/{file_name}", canonical_parent.to_string_lossy());
-    Ok(lock_dir.join(format!("{:016x}.lock", fnv1a64(key.as_bytes()))))
+    parent.join(format!(".{file_name}.lock"))
 }
 
 pub fn acquire_state_lock(path: &Path) -> Result<File, StorageError> {
@@ -113,7 +87,7 @@ pub fn acquire_state_lock(path: &Path) -> Result<File, StorageError> {
     // caller-owned directory during lock acquisition.
     create_private_dir_if_missing(parent)?;
 
-    let lock_path = lock_path_for(path)?;
+    let lock_path = lock_path_for(path);
     if let Ok(meta) = fs::symlink_metadata(&lock_path)
         && meta.file_type().is_symlink()
     {
@@ -317,10 +291,10 @@ mod tests {
             0o750
         );
 
-        let lock_before = lock_path_for(&path).unwrap();
+        let lock_before = lock_path_for(&path);
         fs::set_permissions(&custom_dir, fs::Permissions::from_mode(0o770)).unwrap();
         save_atomic(&path, &state).unwrap();
-        let lock_after = lock_path_for(&path).unwrap();
+        let lock_after = lock_path_for(&path);
         assert_eq!(lock_before, lock_after);
         assert_eq!(
             fs::metadata(&custom_dir).unwrap().permissions().mode() & 0o777,
