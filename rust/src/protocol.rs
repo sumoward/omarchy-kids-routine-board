@@ -493,13 +493,15 @@ impl Session {
         provided_pin: Option<&str>,
         now_utc: DateTime<Utc>,
     ) -> Result<(), (String, String)> {
-        let _lock = acquire_state_lock(&self.state_path).ok();
+        let _lock = acquire_state_lock(&self.state_path)
+            .map_err(|e| ("storage_error".to_string(), e.to_string()))?;
         let baseline = match load_existing(&self.state_path) {
             Ok(Some(latest)) => {
                 self.state = latest.clone();
                 latest
             }
-            _ => self.state.clone(),
+            Ok(None) => self.state.clone(),
+            Err(e) => return Err(("storage_error".to_string(), e.to_string())),
         };
 
         if baseline.parent_pin.is_none() {
@@ -1240,9 +1242,13 @@ mod tests {
         let resp = session.handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc);
         assert!(resp.ok);
 
-        // Break persistence so failed attempt updates cannot be saved to disk.
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        // Make the state directory read-only so existing lock/state can be read
+        // while atomic temp-file writes fail.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
 
         for _ in 0..crate::pin::MAX_FAILED_ATTEMPTS {
             let resp = session.handle_line_at(
@@ -1282,6 +1288,12 @@ mod tests {
         );
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, "pin_locked_out");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[test]
@@ -1313,9 +1325,12 @@ mod tests {
             assert_eq!(resp.error.unwrap().code, "pin_incorrect");
         }
 
-        // Break storage, unlock with the valid PIN, then lock again.
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        // Make directory read-only so lock/reload succeed while persist_state fails.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
         assert!(
             session
                 .handle_line_at(
@@ -1332,7 +1347,11 @@ mod tests {
         );
 
         // Restore storage: one typo must count as attempt 1, not trigger lockout.
-        std::fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let resp = session.handle_line_at(
             r#"{"action":"unlock_parent","pin":"0000"}"#,
             now_local,
@@ -1348,6 +1367,39 @@ mod tests {
                 )
                 .ok
         );
+    }
+
+    #[test]
+    fn parent_auth_returns_storage_error_on_reload_failure_without_overwriting_disk() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(STATE_FILE_NAME);
+        let mut session = Session::open(path.clone()).unwrap();
+        let now_local = sample_local();
+        let now_utc = Utc::now();
+
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"set_pin","pin":"4321"}"#, now_local, now_utc)
+                .ok
+        );
+        assert!(
+            session
+                .handle_line_at(r#"{"action":"lock_parent"}"#, now_local, now_utc)
+                .ok
+        );
+
+        // Corrupt the on-disk state so reloading under lock fails.
+        std::fs::write(&path, "{corrupt-state").unwrap();
+
+        let resp = session.handle_line_at(
+            r#"{"action":"unlock_parent","pin":"4321"}"#,
+            now_local,
+            now_utc,
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "storage_error");
+        // Must not overwrite the disk file with the stale cached snapshot.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{corrupt-state");
     }
 
     #[test]
