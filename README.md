@@ -1,5 +1,10 @@
 # Kids Visual Routine & Chore Board
 
+[![CI](https://github.com/sumoward/omarchy-kids-routine-board/actions/workflows/ci.yml/badge.svg)](https://github.com/sumoward/omarchy-kids-routine-board/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1f7a4c.svg)](LICENSE)
+[![Omarchy](https://img.shields.io/badge/Omarchy-Quattro-2b6777.svg)](https://omarchy.org)
+[![Rust + QML](https://img.shields.io/badge/Stack-Rust%20%2B%20QML-dea584.svg)](rust/Cargo.toml)
+
 An [Omarchy Quattro](https://omarchy.org/manual/shell-plugins/) shell plugin (`io.github.sumoward.kids-routine-board`) built with a **Rust backend** and a **thin QML UI**.
 
 Helps kids breeze through **Morning**, **After School**, **Bedtime**, and **Weekend** checklists with big visual cards, circular countdown rings for timed tasks (like 2-minute toothbrushing), daily streaks, a star jar, and a **parent-PIN-protected reward ledger**.
