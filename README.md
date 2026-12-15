@@ -122,3 +122,10 @@ qmllint -I "$OMARCHY_PATH/shell" BarWidget.qml Panel.qml CountdownRing.qml Plain
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Documentation
+
+- Wiki: https://github.com/sumoward/omarchy-kids-routine-board/wiki
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security: [SECURITY.md](SECURITY.md)
+- Code of conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
