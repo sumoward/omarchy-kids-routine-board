@@ -8,9 +8,9 @@ Item {
     property int totalSeconds: 120
     property int remainingSeconds: totalSeconds
     property bool running: false
-    property color trackColor: Qt.rgba(1, 1, 1, 0.16)
+    property color trackColor: "#ccc1b7"
     property color ringColor: "#f59e0b"
-    property color textColor: "#ffffff"
+    property color textColor: "#33302e"
     property string fontFamily: Style.font.family
 
     readonly property real progress: totalSeconds > 0

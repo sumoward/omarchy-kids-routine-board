@@ -9,6 +9,15 @@ import "Helpers.js" as Helpers
 
 Panel {
     id: root
+    // Financial Times look and feel (Brian, 2026-12-17)
+    readonly property color ftPaper: "#fff1e5"
+    readonly property color ftCard: "#fff7ef"
+    readonly property color ftInk: "#33302e"
+    readonly property color ftMuted: "#66605c"
+    readonly property color ftClaret: "#990f3d"
+    readonly property color ftTeal: "#0d7680"
+    readonly property color ftRule: "#ccc1b7"
+    readonly property string ftSerif: "Georgia"
     moduleName: "io.github.sumoward.kids-routine-board"
     manageIpc: false
 
@@ -219,6 +228,7 @@ Panel {
         contentWidth: panel.fittedContentWidth(Style.space(440))
         contentHeight: panel.fittedContentHeight(Math.min(contentColumn.implicitHeight, Style.space(580)))
 
+        Rectangle { anchors.fill: parent; color: root.ftPaper; border.color: root.ftRule; border.width: 1; z: -1 }
         PanelKeyCatcher {
             id: keyCatcher
             anchors.fill: parent
@@ -237,8 +247,8 @@ Panel {
 
                     PlainText {
                         text: strings.t("plugin.title")
-                        color: Commons.Color.popups.text
-                        font.family: Style.font.family
+                        color: root.ftInk
+                        font.family: root.ftSerif
                         font.pixelSize: Style.font.subtitle
                         font.bold: true
                         Layout.fillWidth: true
@@ -248,7 +258,7 @@ Panel {
                     Rectangle {
                         visible: root.activeChild !== null
                         radius: Style.space(10)
-                        color: Qt.rgba(1, 1, 1, 0.08)
+                        color: root.ftCard
                         implicitWidth: summaryChipRow.implicitWidth + Style.space(14)
                         implicitHeight: Style.space(26)
 
@@ -259,7 +269,7 @@ Panel {
 
                             PlainText {
                                 text: "🔥 " + (root.activeChild ? root.activeChild.streaks.currentStreak : 0) + "d"
-                                color: Commons.Color.popups.text
+                                color: root.ftInk
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption
                                 font.bold: true
@@ -289,7 +299,7 @@ Panel {
                             readonly property bool selected: root.activeChild && root.activeChild.id === modelData.id
 
                             radius: Style.space(14)
-                            color: selected ? Qt.rgba(0.96, 0.62, 0.04, 0.24) : Qt.rgba(1, 1, 1, 0.06)
+                            color: selected ? Qt.rgba(0.96, 0.62, 0.04, 0.24) : root.ftCard
                             border.width: selected ? 1 : 0
                             border.color: root.accentColor
                             implicitWidth: childPillRow.implicitWidth + Style.space(16)
@@ -306,7 +316,7 @@ Panel {
                                 }
                                 PlainText {
                                     text: modelData.name || ""
-                                    color: Commons.Color.popups.text
+                                    color: root.ftInk
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption
                                     font.bold: selected
@@ -343,12 +353,12 @@ Panel {
                             Layout.fillWidth: true
                             implicitHeight: Style.space(32)
                             radius: Style.space(8)
-                            color: selected ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.05)
+                            color: selected ? root.ftRule : root.ftCard
 
                             PlainText {
                                 anchors.centerIn: parent
                                 text: modelData.icon + " " + modelData.label
-                                color: Commons.Color.popups.text
+                                color: root.ftInk
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption
                                 font.bold: selected
@@ -379,7 +389,7 @@ Panel {
                         anchors.fill: parent
                         anchors.margins: Style.space(6)
                         text: root.errorBanner
-                        color: Commons.Color.popups.text
+                        color: root.ftInk
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         wrapMode: Text.WordWrap
@@ -405,7 +415,7 @@ Panel {
                                 readonly property bool isComplete: modelData.progress && modelData.progress.isComplete === true
 
                                 radius: Style.space(8)
-                                color: selected ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.05)
+                                color: selected ? root.ftRule : root.ftCard
                                 border.width: selected ? 1 : 0
                                 border.color: isComplete ? "#22c55e" : root.accentColor
                                 implicitWidth: routineTabRow.implicitWidth + Style.space(14)
@@ -422,7 +432,7 @@ Panel {
                                     }
                                     PlainText {
                                         text: modelData.name || ""
-                                        color: Commons.Color.popups.text
+                                        color: root.ftInk
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.caption
                                         font.bold: selected
@@ -473,7 +483,7 @@ Panel {
                         PlainText {
                             anchors.centerIn: parent
                             text: "🎉 " + strings.t("checklist.completeBanner") + " (+" + (root.currentRoutine ? root.currentRoutine.completionBonusStars : 0) + " ★)"
-                            color: Commons.Color.popups.text
+                            color: root.ftInk
                             font.family: Style.font.family
                             font.pixelSize: Style.font.body
                             font.bold: true
@@ -506,7 +516,7 @@ Panel {
                                 border.width: 1
                                 border.color: done
                                     ? Qt.rgba(0.13, 0.77, 0.37, 0.55)
-                                    : Qt.rgba(1, 1, 1, 0.12)
+                                    : root.ftRule
 
                                 RowLayout {
                                     anchors.fill: parent
@@ -518,7 +528,7 @@ Panel {
                                         implicitWidth: Style.space(34)
                                         implicitHeight: Style.space(34)
                                         radius: Style.space(17)
-                                        color: done ? "#22c55e" : Qt.rgba(1, 1, 1, 0.1)
+                                        color: done ? "#22c55e" : root.ftRule
 
                                         PlainText {
                                             anchors.centerIn: parent
@@ -552,7 +562,7 @@ Panel {
                                         PlainText {
                                             width: parent.width
                                             text: modelData.label || ""
-                                            color: Commons.Color.popups.text
+                                            color: root.ftInk
                                             font.family: Style.font.family
                                             font.pixelSize: Style.font.body
                                             font.bold: !done
@@ -593,7 +603,7 @@ Panel {
                                             : (modelData.durationSecs || 60)
                                         running: isTimerTarget && root.timerRunning
                                         ringColor: done ? "#22c55e" : root.accentColor
-                                        textColor: Commons.Color.popups.text
+                                        textColor: root.ftInk
 
                                         MouseArea {
                                             anchors.fill: parent
@@ -636,7 +646,7 @@ Panel {
                                 }
                                 PlainText {
                                     text: strings.t("stars.balance")
-                                    color: Commons.Color.popups.text
+                                    color: root.ftInk
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption
                                 }
@@ -645,14 +655,14 @@ Panel {
                             Column {
                                 PlainText {
                                     text: "🔥 " + (root.activeChild ? root.activeChild.streaks.currentStreak : 0) + "d"
-                                    color: Commons.Color.popups.text
+                                    color: root.ftInk
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.subtitle
                                     font.bold: true
                                 }
                                 PlainText {
                                     text: strings.t("stars.best") + ": " + (root.activeChild ? root.activeChild.streaks.bestStreak : 0) + "d"
-                                    color: Commons.Color.popups.text
+                                    color: root.ftInk
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption
                                 }
@@ -662,7 +672,7 @@ Panel {
 
                     PlainText {
                         text: strings.t("stars.rewards")
-                        color: Commons.Color.popups.text
+                        color: root.ftInk
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         font.bold: true
@@ -682,7 +692,7 @@ Panel {
                                 width: parent.width
                                 implicitHeight: Style.space(48)
                                 radius: Style.space(10)
-                                color: Qt.rgba(1, 1, 1, 0.06)
+                                color: root.ftCard
 
                                 RowLayout {
                                     anchors.fill: parent
@@ -698,7 +708,7 @@ Panel {
                                         Layout.fillWidth: true
                                         PlainText {
                                             text: modelData.title || ""
-                                            color: Commons.Color.popups.text
+                                            color: root.ftInk
                                             font.family: Style.font.family
                                             font.pixelSize: Style.font.body
                                             elide: Text.ElideRight
@@ -717,7 +727,7 @@ Panel {
                                         radius: Style.space(8)
                                         color: canAfford
                                             ? (root.parentUnlocked ? "#22c55e" : Qt.rgba(1, 1, 1, 0.14))
-                                            : Qt.rgba(1, 1, 1, 0.06)
+                                            : root.ftCard
 
                                         PlainText {
                                             id: redeemLabel
@@ -725,7 +735,7 @@ Panel {
                                             text: root.parentUnlocked
                                                 ? strings.t("stars.redeem")
                                                 : strings.t("stars.unlockToRedeem")
-                                            color: Commons.Color.popups.text
+                                            color: root.ftInk
                                             font.family: Style.font.family
                                             font.pixelSize: Style.font.caption
                                             font.bold: canAfford
@@ -757,7 +767,7 @@ Panel {
                     PlainText {
                         visible: root.activeChild && root.activeChild.recentLedger && root.activeChild.recentLedger.length > 0
                         text: strings.t("stars.recent")
-                        color: Commons.Color.popups.text
+                        color: root.ftInk
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         font.bold: true
@@ -778,7 +788,7 @@ Panel {
                                 PlainText {
                                     Layout.fillWidth: true
                                     text: modelData.note || ""
-                                    color: Commons.Color.popups.text
+                                    color: root.ftInk
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption
                                     elide: Text.ElideRight
@@ -812,7 +822,7 @@ Panel {
                             text: root.pinConfigured
                                 ? strings.t("parent.unlockTitle")
                                 : strings.t("parent.setPinTitle")
-                            color: Commons.Color.popups.text
+                            color: root.ftInk
                             font.family: Style.font.family
                             font.pixelSize: Style.font.subtitle
                             font.bold: true
@@ -822,15 +832,15 @@ Panel {
                             width: parent.width
                             implicitHeight: Style.space(36)
                             radius: Style.space(8)
-                            color: Qt.rgba(1, 1, 1, 0.08)
+                            color: root.ftCard
                             border.width: 1
-                            border.color: Qt.rgba(1, 1, 1, 0.16)
+                            border.color: root.ftRule
 
                             TextInput {
                                 id: pinField
                                 anchors.fill: parent
                                 anchors.margins: Style.space(8)
-                                color: Commons.Color.popups.text
+                                color: root.ftInk
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.body
                                 echoMode: TextInput.Password
@@ -845,7 +855,7 @@ Panel {
                                 anchors.leftMargin: Style.space(8)
                                 visible: pinField.text.length === 0
                                 text: strings.t("parent.pinHint")
-                                color: Qt.rgba(1, 1, 1, 0.45)
+                                color: root.ftMuted
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption
                             }
@@ -887,7 +897,7 @@ Panel {
                             PlainText {
                                 Layout.fillWidth: true
                                 text: strings.t("parent.adjustStars")
-                                color: Commons.Color.popups.text
+                                color: root.ftInk
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption
                                 font.bold: true
@@ -897,13 +907,13 @@ Panel {
                                 implicitWidth: lockText.implicitWidth + Style.space(14)
                                 implicitHeight: Style.space(26)
                                 radius: Style.space(6)
-                                color: Qt.rgba(1, 1, 1, 0.12)
+                                color: root.ftRule
 
                                 PlainText {
                                     id: lockText
                                     anchors.centerIn: parent
                                     text: "🔒 " + strings.t("parent.lock")
-                                    color: Commons.Color.popups.text
+                                    color: root.ftInk
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption
                                 }
@@ -932,12 +942,12 @@ Panel {
                                     Layout.fillWidth: true
                                     implicitHeight: Style.space(32)
                                     radius: Style.space(8)
-                                    color: Qt.rgba(1, 1, 1, 0.1)
+                                    color: root.ftRule
 
                                     PlainText {
                                         anchors.centerIn: parent
                                         text: modelData.label
-                                        color: Commons.Color.popups.text
+                                        color: root.ftInk
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.caption
                                         font.bold: true
@@ -963,7 +973,7 @@ Panel {
                         // Quick Add Child
                         PlainText {
                             text: strings.t("parent.addChild")
-                            color: Commons.Color.popups.text
+                            color: root.ftInk
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption
                             font.bold: true
@@ -977,13 +987,13 @@ Panel {
                                 Layout.fillWidth: true
                                 implicitHeight: Style.space(32)
                                 radius: Style.space(8)
-                                color: Qt.rgba(1, 1, 1, 0.08)
+                                color: root.ftCard
 
                                 TextInput {
                                     id: newChildNameField
                                     anchors.fill: parent
                                     anchors.margins: Style.space(6)
-                                    color: Commons.Color.popups.text
+                                    color: root.ftInk
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption
                                     maximumLength: 40
@@ -995,7 +1005,7 @@ Panel {
                                     anchors.leftMargin: Style.space(6)
                                     visible: newChildNameField.text.length === 0
                                     text: "Child name"
-                                    color: Qt.rgba(1, 1, 1, 0.45)
+                                    color: root.ftMuted
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption
                                 }
